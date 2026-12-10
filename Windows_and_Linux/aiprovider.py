@@ -334,6 +334,9 @@ class GeminiProvider(AIProvider):
     `thinking_config` is omitted for them — passing it could otherwise error.
     """
 
+    # Models that rejected thinking_config; we skip it for them afterwards.
+    _no_thinking_models = set()
+
     # Disable safety filtering across all categories (best-effort; some models
     # may still soft-refuse). Defined once, reused per request.
     _SAFETY_SETTINGS = [
@@ -378,7 +381,7 @@ class GeminiProvider(AIProvider):
             "Get API Key",
             lambda: webbrowser.open("https://aistudio.google.com/app/apikey"))
 
-    def _build_config(self, system_instruction: str) -> "genai_types.GenerateContentConfig":
+    def _build_config(self, system_instruction: str, use_thinking: bool = True) -> "genai_types.GenerateContentConfig":
         """
         Build a per-call GenerateContentConfig.
 
@@ -402,9 +405,11 @@ class GeminiProvider(AIProvider):
         kwargs = {
             "system_instruction": system_instruction,
             "safety_settings": self._SAFETY_SETTINGS,
-            "max_output_tokens": 1000,
+            # Thinking tokens count against this budget; models that cannot turn
+            # thinking off (e.g. Gemini 4) returned empty text with a 1000 cap.
+            "max_output_tokens": 8192,
         }
-        if not is_gemma:
+        if use_thinking and not is_gemma:
             kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_level="minimal")
         return genai_types.GenerateContentConfig(**kwargs)
 
@@ -443,13 +448,38 @@ class GeminiProvider(AIProvider):
         try:
             contents = self._messages_to_contents(prompt) if isinstance(prompt, list) else prompt
 
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=contents,
-                config=self._build_config(system_instruction),
-            )
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                    config=self._build_config(
+                        system_instruction,
+                        use_thinking=self.model_name not in self._no_thinking_models,
+                    ),
+                )
+            except Exception as first_error:
+                # Many Gemini models reject thinking_level="minimal" (HTTP 400
+                # INVALID_ARGUMENT). Retry once without thinking_config.
+                if "thinking" not in str(first_error).lower():
+                    raise
+                logging.warning(f"Retrying without thinking_config: {first_error}")
+                self._no_thinking_models.add(self.model_name)
+                response = self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                    config=self._build_config(system_instruction, use_thinking=False),
+                )
 
             response_text = (response.text or "").rstrip('\n')
+            if not response_text:
+                try:
+                    cand = response.candidates[0] if response.candidates else None
+                    logging.warning(
+                        f"Empty Gemini text: finish_reason={getattr(cand, 'finish_reason', None)}, "
+                        f"usage={getattr(response, 'usage_metadata', None)}"
+                    )
+                except Exception:
+                    pass
 
             if not return_response and not hasattr(self.app, 'current_response_window'):
                 self.app.output_ready_signal.emit(response_text)
